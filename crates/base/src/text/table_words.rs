@@ -8,14 +8,14 @@ use icu_segmenter::LineSegmenter;
 ///
 /// Pieces are cut at the break opportunities of the segmenter gpui wraps text
 /// with, so every script and a path or URL split where the drawn text can.
-/// The one exception is the break after a hyphen: "Short-term" stays one
-/// piece, so its column is wide enough not to need it.
+/// The exceptions are breaks after a hyphen or plus: "Short-term" and "C++" stay
+/// whole, so their column is wide enough not to need them.
 pub(crate) fn unbreakable_segments(line: &str) -> Vec<Range<usize>> {
     let mut segments = Vec::new();
     let mut start = 0;
     for end in LineSegmenter::new_for_non_complex_scripts(Default::default()).segment_str(line) {
         let piece = &line[start..end];
-        if piece.ends_with('-') && end < line.len() {
+        if piece.ends_with(['-', '+']) && end < line.len() {
             continue;
         }
         let leading = piece.len() - piece.trim_start().len();
