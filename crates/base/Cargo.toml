@@ -49,6 +49,7 @@ instant.workspace = true
 itertools = "0.14.0"
 jiff = "1.0"
 lsp-types.workspace = true
+icu_segmenter = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
 markdown = { version = "1.0.0", features = ["serde"] }
 html5ever = "0.27"
 markup5ever_rcdom = "0.3.0"
