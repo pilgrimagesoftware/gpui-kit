@@ -29,6 +29,7 @@ use crate::{
         inline_flow::{InlineFlow, InlineFlowItem, slice_ranges},
         range_highlight::{RangeHighlightFrame, RevealAt, RevealRequest},
         stream_fade::{StreamFadeFrame, TextLeafKey},
+        table_words::unbreakable_segments,
         text_view::linked_image,
     },
     theme::ActiveTheme as _,
@@ -2206,6 +2207,8 @@ struct TableColumnWidths {
     inline_code: HighlightStyle,
     /// Maxima from ordinary text only. Custom cells may shrink after an update.
     widths: Vec<f32>,
+    /// Each column's widest piece of text that cannot wrap, as `widths`.
+    min_widths: Vec<f32>,
     custom_cells: Vec<(usize, usize)>,
 }
 
@@ -3582,6 +3585,8 @@ fn slice_backgrounds(
 
 /// A table column's cell widths for layout, excluding the divider after it.
 struct TableColumn {
+    /// The starting width in the wrap layout; `None` when the table scrolls.
+    basis: Option<f32>,
     /// The width that fits the content on its widest line.
     max: f32,
     /// The width below which the column stops shrinking.
@@ -3633,7 +3638,7 @@ fn measure_table_columns(
             .cloned()
     });
     let measured = cached.unwrap_or_else(|| {
-        let (widths, custom_cells) =
+        let (widths, min_widths, custom_cells) =
             measure_table_text_columns(table, col_count, &text_styles, node_cx, window, cx);
         let measured = Arc::new(TableColumnWidths {
             text_system: text_system_id(window),
@@ -3642,6 +3647,7 @@ fn measure_table_columns(
             mono_family,
             inline_code,
             widths,
+            min_widths,
             custom_cells,
         });
         if let Ok(mut cache) = table.column_widths_cache.0.lock() {
@@ -3680,8 +3686,9 @@ fn measure_table_text_columns(
     node_cx: &NodeContext,
     window: &mut Window,
     cx: &mut App,
-) -> (Vec<f32>, Vec<(usize, usize)>) {
+) -> (Vec<f32>, Vec<f32>, Vec<(usize, usize)>) {
     let mut col_w = vec![CELL_MIN_PX; col_count];
+    let mut col_min = vec![CELL_MIN_PX; col_count];
     let mut custom_cells = Vec::new();
     for (row_ix, row) in table.children.iter().enumerate() {
         let text_style = text_styles.row(row_ix);
@@ -3702,6 +3709,7 @@ fn measure_table_text_columns(
             let text = cell.children.text();
             let highlights = cell.children.inline_highlights(node_cx, cx);
             let mut w = 0.0_f32;
+            let mut min_w = 0.0_f32;
             let mut line_start = 0;
             for line in text.split('\n') {
                 let start = line_start + (line.len() - line.trim_start().len());
@@ -3711,38 +3719,45 @@ fn measure_table_text_columns(
                 if line.is_empty() {
                     continue;
                 }
-                let end = start + line.len();
-                let line_highlights = highlights
-                    .iter()
-                    .filter_map(|(range, highlight)| {
-                        let clipped = range.start.max(start)..range.end.min(end);
-                        (clipped.start < clipped.end).then(|| {
-                            (
-                                clipped.start - start..clipped.end - start,
-                                highlight.clone(),
-                            )
+                let shaped_width = |start: usize, line: &str| {
+                    let end = start + line.len();
+                    let line_highlights = highlights
+                        .iter()
+                        .filter_map(|(range, highlight)| {
+                            let clipped = range.start.max(start)..range.end.min(end);
+                            (clipped.start < clipped.end).then(|| {
+                                (
+                                    clipped.start - start..clipped.end - start,
+                                    highlight.clone(),
+                                )
+                            })
                         })
-                    })
-                    .collect::<Vec<_>>();
-                let mut line_w = gpui::Pixels::ZERO;
-                for (range, scale) in
-                    text_size_ranges(line.len(), &line_highlights, font_size, window.rem_size())
-                {
-                    let highlights = slice_ranges(
-                        &line_highlights,
-                        range.start,
-                        range.end,
-                        |range, highlight| (range, highlight.clone()),
-                    );
-                    let insets = code_insets(&highlights, font_size * scale, window.rem_size());
-                    line_w += insets.left + insets.right;
-                    let runs = text_runs(range.len(), text_style, &highlights);
-                    line_w += window
-                        .text_system()
-                        .layout_line(&line[range], font_size * scale, &runs, None)
-                        .width;
+                        .collect::<Vec<_>>();
+                    let mut line_w = gpui::Pixels::ZERO;
+                    for (range, scale) in
+                        text_size_ranges(line.len(), &line_highlights, font_size, window.rem_size())
+                    {
+                        let highlights = slice_ranges(
+                            &line_highlights,
+                            range.start,
+                            range.end,
+                            |range, highlight| (range, highlight.clone()),
+                        );
+                        let insets = code_insets(&highlights, font_size * scale, window.rem_size());
+                        line_w += insets.left + insets.right;
+                        let runs = text_runs(range.len(), text_style, &highlights);
+                        line_w += window
+                            .text_system()
+                            .layout_line(&line[range], font_size * scale, &runs, None)
+                            .width;
+                    }
+                    line_w
+                };
+                w = w.max(f32::from(shaped_width(start, line)));
+                for segment in unbreakable_segments(line) {
+                    let width = shaped_width(start + segment.start, &line[segment]);
+                    min_w = min_w.max(f32::from(width));
                 }
-                w = w.max(f32::from(line_w));
             }
             // Border-box widths, so the padding and border the cell draws
             // must leave the measured text its full width.
@@ -3752,9 +3767,10 @@ fn measure_table_text_columns(
                 0.
             };
             *slot = slot.max(w + CELL_PAD_PX + border);
+            col_min[ix] = col_min[ix].max(min_w + CELL_PAD_PX + border);
         }
     }
-    (col_w, custom_cells)
+    (col_w, col_min, custom_cells)
 }
 
 impl Paragraph {
@@ -4275,7 +4291,6 @@ impl BlockNode {
         let scroll = matches!(style.table().overflow.x, Some(Overflow::Scroll));
         let nowrap = style.table_cell().text.white_space == Some(WhiteSpace::Nowrap);
         let rem_size = window.rem_size();
-        let wrap_min_px = f32::from(rems(4.).to_pixels(rem_size));
         // Widths were measured with the default cell padding.
         let padding_delta = table_cell_padding_x(style, rem_size) - CELL_PAD_PX;
         // Lengths are rounded to device pixels for layout. Round the content
@@ -4283,6 +4298,13 @@ impl BlockNode {
         // its text on one line.
         let scale_factor = window.scale_factor();
         let device_ceil = |width: f32| (width * scale_factor).ceil() / scale_factor;
+        let min_content = table
+            .column_widths_cache
+            .0
+            .lock()
+            .ok()
+            .and_then(|cache| cache.as_ref().map(|cached| cached.min_widths.clone()))
+            .unwrap_or_default();
         let columns: Vec<TableColumn> = col_w
             .iter()
             .enumerate()
@@ -4295,7 +4317,7 @@ impl BlockNode {
                         .clamp(CELL_WRAP_MIN_PX, CELL_WRAP_MAX_PX)
                         .min(w)
                 } else {
-                    w.min(wrap_min_px)
+                    w.min(CELL_MIN_PX)
                 };
                 let divider = if ix + 1 < col_count {
                     CELL_BORDER_PX
@@ -4303,7 +4325,16 @@ impl BlockNode {
                     0.
                 };
                 let max = device_ceil(w - divider);
+                // In the wrap layout a column starts at its widest unbreakable
+                // piece and shares the rest of the frame by how much wider it
+                // would be, as CSS auto table layout does. Words break only
+                // when those starting widths do not fit.
+                let basis = (!scroll).then(|| {
+                    let min = min_content.get(ix).map_or(w, |min| min + padding_delta);
+                    device_ceil(min.min(w) - divider)
+                });
                 TableColumn {
+                    basis,
                     min: device_ceil(floor - divider).min(max),
                     max,
                     divider,
@@ -4486,8 +4517,13 @@ impl BlockNode {
                 cells.push(
                     TableCellElement(
                         div()
-                            .flex_basis(px(0.))
-                            .flex_grow(CELL_GROW)
+                            .debug_selector(move || format!("markdown-table-cell-{row_ix}-{ix}"))
+                            .flex_basis(px(column.basis.unwrap_or(0.)))
+                            // A zero grow factor would leave a one-word column
+                            // to the slack, so every column keeps a little.
+                            .flex_grow(column.basis.map_or(CELL_GROW, |basis| {
+                                CELL_GROW * (column.max - basis).max(1e-3)
+                            }))
                             .min_w(px(column.min))
                             .max_w(px(column.max))
                             .overflow_hidden()

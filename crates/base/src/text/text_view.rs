@@ -4027,7 +4027,11 @@ mod tests {
             let narrow = first_column(700., style);
             assert_eq!(fits.len(), 3, "{layout}: three rows");
             assert_eq!(fits[0], fits[2], "{layout}: the header fits on one line");
-            assert_eq!(narrow[..2], fits[..2], "{layout}: the short column wraps");
+            // The wrap layout shares room as CSS auto layout does, so a
+            // column of several words may wrap beside a much wider one.
+            if layout == "scroll" {
+                assert_eq!(narrow[..2], fits[..2], "{layout}: the short column wraps");
+            }
         }
 
         let single_line = first_column(4000., TextViewStyle::default())[0];
